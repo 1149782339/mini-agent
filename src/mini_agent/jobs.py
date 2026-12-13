@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Literal
 
-from .store import TaskStore, project_data_dir
+from .store import TaskStore, project_data_dir, task_storage_key
 from .tools.base import ToolError, decode_output
 
 # 与 tools.shell 保持一致；避免顶层互相 import。
@@ -178,8 +178,18 @@ class TaskRegistry:
                 pass
 
     def _restore(self) -> None:
-        """恢复快照；上次进程留下的 running 不可能继续执行，只能标记 lost。"""
+        """恢复快照；上次进程留下的 running 不可能继续执行，只能标记 lost。
+
+        只装载本 registry 所属会话的任务，因此新会话的 task_id 从 task_01 起算；
+        持久化主键按 owner 隔离，不会覆盖其他会话的同名 task_id。
+        """
         for data in self.task_store.load_tasks():
+            owner = data.get("owner_session_id")
+            if self.owner_session_id is None:
+                if owner is not None:
+                    continue
+            elif owner != self.owner_session_id:
+                continue
             task_id = str(data["task_id"])
             suffix = task_id.rsplit("_", 1)[-1]
             if suffix.isdigit():
@@ -324,6 +334,7 @@ class TaskRegistry:
                 upgraded_from_timeout=upgraded_from_timeout,
                 kill_fn=kill_fn,
                 kind="shell",
+                owner_session_id=self.owner_session_id,
                 # 开了通知就唤醒 Agent 继续处理；否则只记录，等用户下次说话。
                 delivery="wake" if notify else "record",
                 notice_id=f"{task_id}:complete",
@@ -394,7 +405,7 @@ class TaskRegistry:
                 self._tasks.pop(task.task_id, None)
             if self.task_store is not None:
                 try:
-                    self.task_store.delete_task(task.task_id)
+                    self.task_store.delete_task(task.task_id, task.owner_session_id)
                 except (OSError, sqlite3.Error):
                     pass
             raise
@@ -533,7 +544,8 @@ class TaskRegistry:
         try:
             spill_dir = project_data_dir() / "spill"
             spill_dir.mkdir(parents=True, exist_ok=True)
-            path = spill_dir / f"{task.task_id}.log"
+            spill_name = task_storage_key(task.task_id, task.owner_session_id).replace(":", "_")
+            path = spill_dir / f"{spill_name}.log"
             path.write_text(text, encoding="utf-8")
             task.log_path = path
         except OSError:

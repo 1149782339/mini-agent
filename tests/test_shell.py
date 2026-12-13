@@ -71,3 +71,52 @@ def test_timeout_kills_process_before_marker(tmp_path: Path) -> None:
     assert "TIMEOUT" in result
     assert not marker.exists(), "超时后进程仍写了标记文件，说明进程树没被杀掉"
     assert elapsed < 8
+
+
+def test_kill_process_tree_reaps_nested_sessions(tmp_path: Path) -> None:
+    """孙子进程也 start_new_session 时，kill_process_tree 仍应清掉整棵树。"""
+    import subprocess
+    from mini_agent.tools.shell import kill_process_tree
+
+    if os.name == "nt":
+        # Windows 走 taskkill /T / Job Object，这里只覆盖 POSIX 分会话孤儿路径。
+        return
+
+    marker = tmp_path / "grand_alive"
+    # 父进程再拉一个独立会话的 sleep；父被杀后若清理不完整，孙子会继续跑并写标记。
+    parent_code = (
+        "import os, subprocess, sys, time\n"
+        "g = subprocess.Popen([sys.executable, '-c', "
+        "'import time; time.sleep(20)'], start_new_session=True)\n"
+        "print(g.pid, flush=True)\n"
+        "time.sleep(20)\n"
+    )
+    parent = subprocess.Popen(
+        [sys.executable, "-c", parent_code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    assert parent.stdout is not None
+    line = parent.stdout.readline().strip()
+    assert line.isdigit(), line
+    grand_pid = int(line)
+    # 确认孙子还在
+    os.kill(grand_pid, 0)
+
+    kill_process_tree(parent)
+    parent.wait(timeout=5)
+    assert parent.poll() is not None
+
+    # 给内核一点时间回收；孙子若成孤儿会继续活着
+    deadline = time.monotonic() + 2
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(grand_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+            break
+    assert not alive, f"孙子进程 {grand_pid} 在父进程被杀后仍存活"

@@ -457,7 +457,7 @@ class SubagentTool(Tool):
                     lines = collect_stdout(proc, timeout, _on_line, win_job)
                 except ProcessTimeout:
                     raise ToolError(
-                        f"子代理运行超过 {timeout}s 被杀。任务太大请拆小后重试。", 21
+                        f"子代理在 {timeout}s 超时限制内未结束，已被终止。可提高 timeout 后重试，或把任务拆小。", 21
                     ) from None
                 _report(step, tokens, "", "done", proc.returncode)
             finally:

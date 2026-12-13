@@ -7,8 +7,8 @@
 - 命令大体不受限（能跑编译、测试、git），但 cwd 必须落在 workdir 内；
 - 直接调用 rm/mv（含 /bin/rm、/usr/bin/mv）会被拒绝，请改用 RM/MV 工具。
   这是安全带，拦不住 python / find -delete / git rm 等绕法；
-- 超时杀整棵进程树：POSIX 杀进程组；Windows 优先用 Job Object，
-  taskkill 作为兜底，避免子进程变成孤儿；
+- 超时杀整棵进程树：POSIX 先收集子孙再杀各进程组（应对 start_new_session 的孙进程）；
+  Windows 优先用 Job Object，taskkill /T 作为兜底，避免子进程变成孤儿；
 - stdin 关闭，杜绝交互式命令把主循环挂死。
 """
 from __future__ import annotations
@@ -307,11 +307,76 @@ def terminate_active_shells() -> None:
                 pass
 
 
-def kill_process_tree(proc: subprocess.Popen) -> None:
-    """兜底清理：POSIX 杀进程组；Windows 用 taskkill 再退化为 kill 子进程。
+def _posix_ppid_map() -> dict[int, list[int]]:
+    """pid -> children。优先读 /proc，否则用 ps。"""
+    children: dict[int, list[int]] = {}
+    if os.path.isdir("/proc"):
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            entries = []
+        for name in entries:
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            try:
+                with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+                    stat = fh.read()
+                # stat: pid (comm) state ppid ...；comm 可能含空格与括号
+                rparen = stat.rfind(")")
+                if rparen < 0:
+                    continue
+                fields = stat[rparen + 2 :].split()
+                if len(fields) < 2:
+                    continue
+                ppid = int(fields[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            children.setdefault(ppid, []).append(pid)
+        return children
 
-    Windows 正常路径是 Job Object（见 WindowsJob）；这里只在 Job 创建或
-    绑定失败时使用，因此不保证一定连孙进程一起清掉。
+    try:
+        out = subprocess.check_output(
+            ["ps", "-A", "-o", "pid=", "-o", "ppid="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return children
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        children.setdefault(ppid, []).append(pid)
+    return children
+
+
+def descendant_pids(root_pid: int) -> list[int]:
+    """root 的全部子孙 pid（不含 root 自己）。先快照再杀，避免父死后 PPID 断链。"""
+    children = _posix_ppid_map()
+    found: list[int] = []
+    stack = list(children.get(root_pid, []))
+    seen = {root_pid}
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        found.append(pid)
+        stack.extend(children.get(pid, []))
+    return found
+
+
+def kill_process_tree(proc: subprocess.Popen) -> None:
+    """杀掉进程及其子孙。
+
+    POSIX：run_command / 子代理都用 start_new_session，孙进程往往不在同一
+    进程组；只 killpg(根) 会留下孤儿。先收集子孙，再对它们各自的进程组
+    和 pid 发 SIGKILL。Windows 正常路径是 Job Object；这里用 taskkill /T。
     """
     if os.name == "nt":
         # taskkill /T 连带子孙进程，/F 强制；CREATE_NO_WINDOW 避免闪黑框
@@ -331,13 +396,37 @@ def kill_process_tree(proc: subprocess.Popen) -> None:
                 pass
         return
 
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, AttributeError):
+    root = getattr(proc, "pid", None)
+    if not root:
+        return
+
+    descendants = descendant_pids(root)
+    our_pgid = os.getpgrp()
+    pgids: set[int] = set()
+    for pid in [root, *descendants]:
         try:
-            proc.kill()
-        except OSError:
+            pgid = os.getpgid(pid)
+        except (ProcessLookupError, PermissionError, OSError):
+            continue
+        if pgid != our_pgid:
+            pgids.add(pgid)
+
+    for pgid in pgids:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
             pass
+
+    for pid in descendants:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 class ShellTools:
