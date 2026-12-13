@@ -556,3 +556,54 @@ def test_recovered_notice_is_limited_to_owner_session(tmp_path: Path) -> None:
     owner.on_complete(owner_seen.append)
     assert len(owner_seen) == 1
     assert owner_seen[0].result == "private-result"
+
+
+def test_task_ids_restart_per_session(tmp_path: Path) -> None:
+    """不同会话各自从 task_01 起算；同名 id 不会互相覆盖持久化记录。"""
+    store = TaskStore(tmp_path / "sessions.db")
+    a = TaskRegistry(task_store=store, owner_session_id="sess-a")
+    t_a1 = a.add_task(
+        lambda _task: "a1",
+        command="a1",
+        cwd=tmp_path,
+        owner_session_id="sess-a",
+        delivery="wake",
+    )
+    t_a2 = a.add_task(
+        lambda _task: "a2",
+        command="a2",
+        cwd=tmp_path,
+        owner_session_id="sess-a",
+        delivery="none",
+    )
+    assert t_a1.task_id == "task_01"
+    assert t_a2.task_id == "task_02"
+    assert t_a1.done.wait(timeout=2) and t_a2.done.wait(timeout=2)
+
+    b = TaskRegistry(task_store=store, owner_session_id="sess-b")
+    t_b1 = b.add_task(
+        lambda _task: "b1",
+        command="b1",
+        cwd=tmp_path,
+        owner_session_id="sess-b",
+        delivery="wake",
+    )
+    assert t_b1.task_id == "task_01"
+    assert t_b1.done.wait(timeout=2)
+    assert b.get("task_02") is None
+    assert a.get("task_01") is not None
+    assert "a1" in a.task_manage("get", "task_01", owner_session_id="sess-a")
+    assert "b1" in b.task_manage("get", "task_01", owner_session_id="sess-b")
+
+    # 重新打开 A：序号接着 A 自己的历史，而不是被 B 抬高
+    a2 = TaskRegistry(task_store=store, owner_session_id="sess-a")
+    assert a2.get("task_01") is not None
+    t_a3 = a2.add_task(
+        lambda _task: "a3",
+        command="a3",
+        cwd=tmp_path,
+        owner_session_id="sess-a",
+        delivery="none",
+    )
+    assert t_a3.task_id == "task_03"
+    assert t_a3.done.wait(timeout=2)

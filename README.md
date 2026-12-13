@@ -306,7 +306,7 @@ uv run python examples/smoke_test.py      # 工具闭环 + 真实压缩
 
 ## 已知限制
 
-- 后台 Task 没有做：子代理仍然会挡住父轮。下载/编译用后台 `run_command` 即可。
+- 后台 Task：交互模式下 `run_in_background=true` 立刻返回 `task_id`，完成后自动送回结果；默认仍同步（挡住父轮）。`-p` 模式不提供后台子代理（退出后没有人接手）。下载/编译也可直接用后台 `run_command`。
 - `-p` 模式关闭完成通知（退出后没有人接手），结束时会清掉还在跑的后台任务。
 - 没有 watch_patterns、heartbeat、跨重启恢复，也没有关掉窗口还能继续跑的网关。
 - 审批没有实现。`check_permissions` 只是扩展点。

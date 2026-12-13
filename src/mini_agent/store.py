@@ -150,6 +150,14 @@ def _system_message(system_prompt: str) -> dict:
     return {"role": "system", "content": system_prompt}
 
 
+
+def task_storage_key(task_id: str, owner_session_id: str | None) -> str:
+    """持久化主键：有 owner 时按会话隔离，避免不同会话抢同一个 task_01。"""
+    if owner_session_id:
+        return f"{owner_session_id}::{task_id}"
+    return task_id
+
+
 class TaskStore:
     """后台任务快照；每次操作使用独立连接，允许 worker 线程安全写入。
 
@@ -181,7 +189,16 @@ class TaskStore:
 
     def save_task(self, snapshot: dict) -> None:
         payload = json.dumps(snapshot, ensure_ascii=False, default=str)
+        local_id = str(snapshot["task_id"])
+        owner = snapshot.get("owner_session_id")
+        pk = task_storage_key(local_id, owner)
         with self._connection() as conn:
+            # 旧版用本地 id 当主键；迁移到会话隔离键时删掉同 owner 的旧行。
+            if pk != local_id:
+                conn.execute(
+                    "DELETE FROM tasks WHERE task_id = ? AND owner_session_id IS ?",
+                    (local_id, owner),
+                )
             conn.execute(
                 """INSERT INTO tasks
                    (task_id, owner_session_id, status, notification_state, payload, updated_at)
@@ -193,8 +210,8 @@ class TaskStore:
                        payload=excluded.payload,
                        updated_at=excluded.updated_at""",
                 (
-                    snapshot["task_id"],
-                    snapshot.get("owner_session_id"),
+                    pk,
+                    owner,
                     snapshot["status"],
                     snapshot["notification_state"],
                     payload,
@@ -202,9 +219,16 @@ class TaskStore:
                 ),
             )
 
-    def delete_task(self, task_id: str) -> None:
+    def delete_task(self, task_id: str, owner_session_id: str | None = None) -> None:
+        pk = task_storage_key(task_id, owner_session_id)
         with self._connection() as conn:
-            conn.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
+            conn.execute("DELETE FROM tasks WHERE task_id = ?", (pk,))
+            # 兼容尚未迁移的旧主键
+            if pk != task_id:
+                conn.execute(
+                    "DELETE FROM tasks WHERE task_id = ? AND owner_session_id IS ?",
+                    (task_id, owner_session_id),
+                )
 
     def load_tasks(self) -> list[dict]:
         with self._connection() as conn:

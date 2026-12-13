@@ -210,3 +210,81 @@ def test_background_subagent_runs_real_process_protocol(tmp_path, monkeypatch) -
     assert task.meta["type"] == "subagent"
 
 
+
+
+def test_subagent_timeout_message_mentions_timeout(tmp_path, monkeypatch) -> None:
+    """超时文案应说明是超时，而不是笼统说任务太大。"""
+    monkeypatch.setattr(
+        "mini_agent.tools.subagent.build_child_argv",
+        lambda _task, _prompt_file: [sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+
+    def boom(proc, timeout, on_line, job=None):
+        from mini_agent.tools.subagent import ProcessTimeout, _kill_proc
+        _kill_proc(proc, job)
+        raise ProcessTimeout()
+
+    monkeypatch.setattr("mini_agent.tools.subagent.collect_stdout", boom)
+    jobs = TaskRegistry()
+    tool = SubagentTool(jobs=jobs)
+    with pytest.raises(ToolError) as exc_info:
+        tool.call({"prompt": "slow", "timeout": 60}, ToolContext(tmp_path))
+    assert exc_info.value.error_code == 21
+    msg = str(exc_info.value)
+    assert "超时" in msg
+    assert "60s" in msg
+    assert "任务太大请拆小后重试" not in msg
+
+
+def test_cancel_subagent_kills_nested_run_command(tmp_path, monkeypatch) -> None:
+    """取消后台子代理时，它内部 start_new_session 拉起的命令也应被清掉。"""
+    if os.name == "nt":
+        return
+
+    nested_pid_file = tmp_path / "nested.pid"
+    child_code = (
+        "import os, subprocess, sys, time\n"
+        f"pid_path = {str(nested_pid_file)!r}\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
+        " start_new_session=True)\n"
+        "open(pid_path, 'w').write(str(p.pid))\n"
+        "print('{\"type\": \"result\", \"result\": \"should-not-finish\"}', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    monkeypatch.setattr(
+        "mini_agent.tools.subagent.build_child_argv",
+        lambda _task, _prompt_file: [sys.executable, "-c", child_code],
+    )
+    jobs = TaskRegistry()
+    tool = SubagentTool(jobs=jobs)
+    started = tool.call(
+        {"prompt": "nest", "run_in_background": True, "timeout": 120},
+        ToolContext(tmp_path),
+    )
+    task_id = started.meta["task_id"]
+    deadline = time.monotonic() + 5
+    nested_pid = None
+    while time.monotonic() < deadline:
+        if nested_pid_file.exists():
+            nested_pid = int(nested_pid_file.read_text().strip())
+            break
+        time.sleep(0.05)
+    assert nested_pid is not None, "子代理没有拉起嵌套进程"
+    os.kill(nested_pid, 0)
+
+    report = jobs.task_manage("cancel", task_id)
+    assert "已发出终止" in report or "cancelled" in report or "exit=" in report
+    task = jobs.get(task_id)
+    assert task is not None
+    assert task.done.wait(timeout=5)
+
+    dead_deadline = time.monotonic() + 2
+    alive = True
+    while time.monotonic() < dead_deadline:
+        try:
+            os.kill(nested_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+            break
+    assert not alive, f"取消子代理后嵌套进程 {nested_pid} 仍在运行"
